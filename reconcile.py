@@ -522,11 +522,13 @@ def classify_orders(orders_df, bd_rows, other_rows, product_costs):
       - AND the order is NOT found in Bluedart OR Other status sheets
     => treat it as Other-Delivered (i.e. assumed delivered).
     """
-    bd_index = resolve_bluedart_status(bd_rows)
-    other_index = {r[0]: r[1] for r in other_rows}
+    bd_index    = resolve_bluedart_status(bd_rows)
+    other_index = {r[0]: r for r in other_rows}   # order_no → full row
 
     bd_delivered = set()
     bd_rto = set()
+    sc_delivered = set()   # Shipclues platform delivered
+    ef_delivered = set()   # Expressfly platform delivered
     other_delivered = set()
     other_rto = set()
     unknown = set()
@@ -535,37 +537,67 @@ def classify_orders(orders_df, bd_rows, other_rows, product_costs):
     fulfilled_names = set(orders_df["Name"].dropna().tolist())
     paid_orders = set(orders_df.loc[orders_df["Financial Status"] == "paid", "Name"].dropna().tolist())
 
+    # order -> (platform, courier name) for the source that decided its
+    # status, so CourierAnalysis splits exactly the orders Reconciliation counts
+    courier_of = {}
+
+    def other_platform(courier):
+        # Shipclues rows are tagged "SHIPCLUES (...)" and delivery*.xlsx rows
+        # exactly "DELHIVERY". Expressfly also ships via Delhivery
+        # ("Delhivery_Surface_E2"), so a prefix match would steal its orders.
+        cu = str(courier).strip().upper() if courier else ""
+        if cu.startswith("SHIPCLUES") or cu == "DELHIVERY":
+            return "Shipclues"
+        return "Expressfly"
+
     for n in fulfilled_names:
         bd_status = bd_index.get(n)
-        ot_status = other_index.get(n)
+        ot_row    = other_index.get(n)
+        ot_status = ot_row[1] if ot_row else None
+        ot_courier = ot_row[3] if ot_row and len(ot_row) > 3 else None
 
         if is_bluedart_delivered(bd_status):
             bd_delivered.add(n)
+            courier_of[n] = ("Bluedart", "Bluedart")
         elif is_bluedart_rto(bd_status):
             bd_rto.add(n)
+            courier_of[n] = ("Bluedart", "Bluedart")
         elif is_other_delivered(ot_status):
             other_delivered.add(n)
+            plat = other_platform(ot_courier)
+            courier_of[n] = (plat, ot_courier)
+            if plat == "Shipclues":
+                sc_delivered.add(n)
+            else:
+                ef_delivered.add(n)
         elif is_other_rto(ot_status):
             other_rto.add(n)
+            courier_of[n] = (other_platform(ot_courier), ot_courier)
         else:
-            # No definite status in either source.
-            # If paid -> assume delivered (Other column).
             if n in paid_orders:
                 paid_no_status_assumed_delivered.add(n)
                 other_delivered.add(n)
+                ef_delivered.add(n)   # assumed delivered goes to expressfly bucket
+                courier_of[n] = ("Expressfly", "ASSUMED (paid, no tracking)")
             else:
-                # COD order still in flight (or with no record at all). It is
-                # neither delivered nor RTO yet, so it gets its own bucket
-                # instead of silently vanishing from the percentages.
                 unknown.add(n)
+                if bd_status is not None:
+                    courier_of[n] = ("Bluedart", "Bluedart")
+                elif ot_row is not None:
+                    courier_of[n] = (other_platform(ot_courier), ot_courier)
+                else:
+                    courier_of[n] = ("No Tracking", None)
 
     return {
         "bd_delivered": bd_delivered,
         "bd_rto": bd_rto,
+        "sc_delivered": sc_delivered,
+        "ef_delivered": ef_delivered,
         "other_delivered": other_delivered,
         "other_rto": other_rto,
         "unknown": unknown,
         "paid_no_status_assumed_delivered": paid_no_status_assumed_delivered,
+        "courier_of": courier_of,
     }
 
 
@@ -595,15 +627,19 @@ def build_payment_split(orders_df, classification):
 
 
 def build_product_cost(raw_fulfilled, classification, product_costs):
-    """ProductCost data: variant counts (Bluedart + Other delivered) and parent rollup."""
-    bd_delivered = classification["bd_delivered"]
-    other_delivered = classification["other_delivered"]
+    """ProductCost data: variant counts (Bluedart + Shipclues + Expressfly delivered) and parent rollup."""
+    bd_delivered       = classification["bd_delivered"]
+    sc_delivered       = classification["sc_delivered"]
+    ef_delivered       = classification["ef_delivered"]
 
-    bd_variant = defaultdict(int)
-    other_variant = defaultdict(int)
-    parent_bd = defaultdict(int)
-    parent_other = defaultdict(int)
+    bd_variant  = defaultdict(int)
+    sc_variant  = defaultdict(int)
+    ef_variant  = defaultdict(int)
+    parent_bd   = defaultdict(int)
+    parent_sc   = defaultdict(int)
+    parent_ef   = defaultdict(int)
 
+    all_parents = set()
     for _, row in raw_fulfilled.iterrows():
         name = row.get("Name")
         variant = row.get("Lineitem name")
@@ -614,21 +650,30 @@ def build_product_cost(raw_fulfilled, classification, product_costs):
         if not variant or qty == 0:
             continue
         parent = parent_product(variant)
+        all_parents.add(parent)
         if name in bd_delivered:
-            bd_variant[variant] += qty
-            parent_bd[parent] += qty
-        elif name in other_delivered:
-            other_variant[variant] += qty
-            parent_other[parent] += qty
+            bd_variant[variant]  += qty
+            parent_bd[parent]    += qty
+        elif name in sc_delivered:
+            sc_variant[variant]  += qty
+            parent_sc[parent]    += qty
+        elif name in ef_delivered:
+            ef_variant[variant]  += qty
+            parent_ef[parent]    += qty
 
-    parents = sorted(set(parent_bd) | set(parent_other))
+    # Every fulfilled parent, not only those with a delivered unit: a product
+    # whose units were all RTO / in transit must still appear so DeliveryAnalysis
+    # Total Qty covers every fulfilled unit.
+    parents = sorted(all_parents)
     rollup = [
-        (p, parent_bd.get(p, 0), parent_other.get(p, 0), product_costs.get(p))
+        (p, parent_bd.get(p, 0), parent_sc.get(p, 0), parent_ef.get(p, 0),
+         product_costs.get(p))
         for p in parents
     ]
     return {
-        "bd_variants": sorted(bd_variant.items()),
-        "other_variants": sorted(other_variant.items()),
+        "bd_variants":  sorted(bd_variant.items()),
+        "sc_variants":  sorted(sc_variant.items()),
+        "ef_variants":  sorted(ef_variant.items()),
         "rollup": rollup,
     }
 
@@ -727,7 +772,10 @@ def write_orders(ws, orders_df, classification):
         if name_val in assumed:
             ws.cell(i, 11, "Delivered")
         else:
-            ws.cell(i, 11, f'=IFERROR(VLOOKUP(A{i},OtherStatus!$A:$B,2,FALSE),"")')
+            ws.cell(i, 11,
+                f'=IFERROR(VLOOKUP(A{i},ShipcluesStatus!$A:$B,2,FALSE),'
+                f'IFERROR(VLOOKUP(A{i},ExpressflyStatus!$A:$B,2,FALSE),""))'
+            )
 
     widths = {1: 8, 2: 14, 3: 18, 4: 16, 5: 18, 6: 9, 7: 9, 8: 8, 9: 10,
               10: 22, 11: 22, 12: 36}
@@ -751,9 +799,8 @@ def write_bluedart_status(ws, rows):
 
 def write_other_status(ws, rows, assumed_orders):
     """
-    Append rows from expressfly, then append synthetic rows for
-    paid-orders-with-no-status (so that the VLOOKUP in Orders would still
-    work if we ever switched back from hardcoded "Delivered").
+    Write all Other-courier rows into OtherStatus (kept for VLOOKUP in Orders sheet).
+    Also writes synthetic rows for assumed-delivered orders.
     """
     ws.append(["Order Number", "Order Status", "Airwaybill Number", "Courier Name",
                "Order Date", "Service Provider Comment", "No of Attempt", "Zone"])
@@ -775,57 +822,158 @@ def write_other_status(ws, rows, assumed_orders):
     ws.freeze_panes = "A2"
 
 
+def _platform_of(courier_name):
+    if courier_name is None:
+        return "Other"
+    c = str(courier_name).upper()
+    if c.startswith("SHIPCLUES"):
+        return "Shipclues"
+    if c.strip() == "DELHIVERY":   # delivery*.xlsx rows, not Expressfly's Delhivery_*
+        return "Delhivery"
+    if "EXPRESSFLY" in c or "XFLY" in c:
+        return "Expressfly"
+    if "BLUEDART" in c:
+        return "Bluedart (Other)"
+    return "Expressfly"
+
+
+def _service_of(courier_name):
+    if courier_name is None:
+        return "Unknown"
+    c = str(courier_name).strip()
+    cu = c.upper()
+
+    # Assumed-delivered synthetic rows
+    if cu == "ASSUMED (PAID, NO TRACKING)":
+        return "Assumed Delivered"
+
+    # Strip "SHIPCLUES (...)" wrapper added by build_shipclues_status
+    inner = c
+    if cu.startswith("SHIPCLUES (") and c.endswith(")"):
+        inner = c[len("SHIPCLUES ("):-1].strip()
+    iu = inner.upper()
+
+    # Bluedart variants
+    if "BLUEDART" in iu:
+        if "1KG" in iu or "1 KG" in iu:
+            return "Bluedart 1kg"
+        return "Bluedart"
+
+    # Delhivery variants
+    if "DELHIVERY" in iu:
+        if "1KG" in iu or "1 KG" in iu or "PREMIUM" in iu:
+            return "Delhivery 1kg"
+        return "Delhivery"
+
+    # Other known couriers — normalize separators/case
+    for keyword, label in [
+        ("SHADOWFAX",   "Shadowfax"),
+        ("EKART",       "Ekart"),
+        ("XPRESSBEES",  "Xpressbees"),
+        ("ECOM",        "Ecom Express"),
+        ("DTDC",        "DTDC"),
+        ("SMARTR",      "Smartr"),
+        ("VALMO",       "Valmo"),
+    ]:
+        if keyword in iu:
+            return label
+
+    # Fallback: clean up underscores/extra spaces
+    return inner.replace("_", " ").strip()
+
+
+def _write_courier_tab(ws, rows):
+    """Write a single courier-platform status tab with Platform and Service columns."""
+    ws.append(["Order Number", "Order Status", "Airwaybill Number", "Courier Name",
+               "Order Date", "Service Provider Comment", "No of Attempt", "Zone",
+               "Platform", "Service"])
+    for cell in ws[1]:
+        cell.font = HEADER_FONT
+    for row in rows:
+        courier_name = row[3] if len(row) > 3 else None
+        ws.append(list(row) + [_platform_of(courier_name), _service_of(courier_name)])
+    widths = [14, 18, 22, 22, 14, 36, 12, 8, 18, 28]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = "A2"
+
+
+def write_split_courier_tabs(ws_sc, ws_ef, expressfly_rows, shipclues_rows, delivery_rows, assumed_orders):
+    """
+    Write per-platform status tabs:
+      ws_sc  → ShipcluesStatus  (shipclues + delhivery rows)
+      ws_ef  → ExpressflyStatus (expressfly rows + assumed-delivered synthetic rows)
+    """
+    # ShipcluesStatus: shipclues rows + delhivery (delivery*.xlsx) rows
+    sc_rows = list(shipclues_rows or []) + list(delivery_rows or [])
+    _write_courier_tab(ws_sc, sc_rows)
+
+    # ExpressflyStatus: expressfly rows + assumed-delivered synthetic rows
+    ef_existing = {r[0] for r in (expressfly_rows or [])}
+    ef_rows = list(expressfly_rows or [])
+    for n in sorted(assumed_orders):
+        if n not in ef_existing:
+            ef_rows.append([n, "Delivered", None, "ASSUMED (paid, no tracking)", None,
+                            "Auto-marked delivered: paid order with no delivery record", None, None])
+    _write_courier_tab(ws_ef, ef_rows)
+
+
 def write_product_cost(ws, data):
-    bd = data["bd_variants"]
-    other = data["other_variants"]
+    bd    = data["bd_variants"]
+    sc    = data["sc_variants"]
+    ef    = data["ef_variants"]
     rollup = data["rollup"]
 
-    ws["A1"] = "Bluedart Variant"
-    ws["B1"] = "Qty"
-    ws["D1"] = "Other Variant"
-    ws["E1"] = "Qty"
-    ws["G2"] = "Product Name"
-    ws["H2"] = "Bluedart"
-    ws["I2"] = "Other"
-    ws["J2"] = "Total"
-    ws["K2"] = "Cost"
-    ws["L2"] = "Total Cost"
+    ws["A1"] = "Bluedart Variant";   ws["B1"] = "Qty"
+    ws["D1"] = "Shipclues Variant";  ws["E1"] = "Qty"
+    ws["F1"] = "Expressfly Variant"; ws["G1"] = "Qty"  # shifted right one col
+    ws["I2"] = "Product Name"
+    ws["J2"] = "Bluedart"
+    ws["K2"] = "Shipclues"
+    ws["L2"] = "Expressfly"
+    ws["M2"] = "Total"
+    ws["N2"] = "Cost"
+    ws["O2"] = "Total Cost"
 
-    for ref in ("A1", "B1", "D1", "E1", "G2", "H2", "I2", "J2", "K2", "L2"):
+    for ref in ("A1","B1","D1","E1","F1","G1","I2","J2","K2","L2","M2","N2","O2"):
         ws[ref].font = HEADER_FONT
 
     for i, (variant, qty) in enumerate(bd, start=2):
-        ws.cell(i, 1, variant)
-        ws.cell(i, 2, qty)
-    for i, (variant, qty) in enumerate(other, start=2):
-        ws.cell(i, 4, variant)
-        ws.cell(i, 5, qty)
+        ws.cell(i, 1, variant); ws.cell(i, 2, qty)
+    for i, (variant, qty) in enumerate(sc, start=2):
+        ws.cell(i, 4, variant); ws.cell(i, 5, qty)
+    for i, (variant, qty) in enumerate(ef, start=2):
+        ws.cell(i, 6, variant); ws.cell(i, 7, qty)
 
     start = 3
-    for i, (pname, bd_qty, other_qty, cost) in enumerate(rollup):
+    for i, (pname, bd_qty, sc_qty, ef_qty, cost) in enumerate(rollup):
         r = start + i
-        ws.cell(r, 7, pname)
-        ws.cell(r, 8, bd_qty)
-        ws.cell(r, 9, other_qty)
-        ws.cell(r, 10, f"=H{r}+I{r}")
+        ws.cell(r, 9,  pname)
+        ws.cell(r, 10, bd_qty)
+        ws.cell(r, 11, sc_qty)
+        ws.cell(r, 12, ef_qty)
+        ws.cell(r, 13, f"=J{r}+K{r}+L{r}")
         if cost is None:
-            ws.cell(r, 11, None).fill = YELLOW
+            cell = ws.cell(r, 14, None)
+            if bd_qty or sc_qty or ef_qty:   # only flag costs that matter
+                cell.fill = YELLOW
         else:
-            ws.cell(r, 11, cost)
-        ws.cell(r, 12, f"=J{r}*K{r}")
+            ws.cell(r, 14, cost)
+        ws.cell(r, 15, f"=M{r}*N{r}")
 
     if rollup:
         total_row = start + len(rollup)
         last = total_row - 1
-        ws.cell(total_row, 7, "TOTAL").font = HEADER_FONT
-        ws.cell(total_row, 8, f"=SUM(H{start}:H{last})").font = HEADER_FONT
-        ws.cell(total_row, 9, f"=SUM(I{start}:I{last})").font = HEADER_FONT
-        ws.cell(total_row, 10, f"=SUM(J{start}:J{last})").font = HEADER_FONT
-        ws.cell(total_row, 12, f"=SUM(L{start}:L{last})").font = HEADER_FONT
-        ws.cell(total_row, 13, f"=IFERROR(L{total_row}/J{total_row},0)").font = HEADER_FONT
+        ws.cell(total_row, 9,  "TOTAL").font = HEADER_FONT
+        for col in (10, 11, 12):
+            c = get_column_letter(col)
+            ws.cell(total_row, col, f"=SUM({c}{start}:{c}{last})").font = HEADER_FONT
+        ws.cell(total_row, 13, f"=SUM(M{start}:M{last})").font = HEADER_FONT
+        ws.cell(total_row, 15, f"=SUM(O{start}:O{last})").font = HEADER_FONT
+        ws.cell(total_row, 16, f"=IFERROR(O{total_row}/M{total_row},0)").font = HEADER_FONT
 
-    widths = {1: 55, 2: 8, 4: 55, 5: 8, 7: 55, 8: 10, 9: 10, 10: 10,
-              11: 10, 12: 14, 13: 14}
+    widths = {1: 55, 2: 8, 4: 55, 5: 8, 6: 55, 7: 8,
+              9: 55, 10: 12, 11: 12, 12: 12, 13: 10, 14: 10, 15: 14, 16: 14}
     for c, w in widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
 
@@ -867,7 +1015,7 @@ def write_pnl(ws, pnl_rows):
         else:
             ws.cell(r, 5, cost)
         ws.cell(r, 6, f"=C{r}*E{r}")                  # Product Cost
-        ws.cell(r, 7, f"=C{r}*Reconciliation!$E$23")  # Shipping
+        ws.cell(r, 7, f"=C{r}*Reconciliation!$E$19")  # Shipping (avg per delivered order)
         ws.cell(r, 8, None).fill = YELLOW             # Meta Spend (manual, excl GST)
         ws.cell(r, 9, f"=H{r}*1.18")                  # Meta +18% GST
         ws.cell(r, 10, f"=D{r}-F{r}-G{r}-I{r}")       # Profit/Loss
@@ -920,8 +1068,8 @@ def write_delivery_analysis(ws, rollup_len, pc_start=3):
     """
     ws["B1"] = "Data derived based on delivered (quantities / units)"
     ws["B1"].font = HEADER_FONT
-    headers = ["Product Name", "Total Qty", "Bluedart Qty", "Other Qty",
-               "Delivered Qty", "RTO Qty", "Unknown Qty",
+    headers = ["Product Name", "Total Qty", "Bluedart Qty", "Shipclues Qty",
+               "Expressfly Qty", "Delivered Qty", "RTO Qty", "Unknown Qty",
                "Delivery%", "RTO%", "Unknown%", "Check"]
     for i, h in enumerate(headers, start=2):
         ws.cell(2, i, h).font = HEADER_FONT
@@ -929,65 +1077,80 @@ def write_delivery_analysis(ws, rollup_len, pc_start=3):
     for i in range(rollup_len):
         r = 3 + i
         pc_r = pc_start + i
-        ws.cell(r, 2, f"=ProductCost!G{pc_r}")
-        ws.cell(r, 3, None)  # C Total Qty   - filled by populate_unit_counts
-        ws.cell(r, 4, f"=ProductCost!H{pc_r}")
-        ws.cell(r, 5, f"=ProductCost!I{pc_r}")
-        ws.cell(r, 6, f"=SUM(D{r}:E{r})")
-        ws.cell(r, 7, None)  # G RTO Qty     - filled by populate_unit_counts
-        ws.cell(r, 8, None)  # H Unknown Qty - filled by populate_unit_counts
-        ws.cell(r, 9, f"=IFERROR(F{r}/C{r}*100,0)")
+        ws.cell(r, 2, f"=ProductCost!I{pc_r}")   # Product Name  (col I)
+        ws.cell(r, 3, None)                        # C Total Qty   - populate_unit_counts
+        ws.cell(r, 4, f"=ProductCost!J{pc_r}")    # Bluedart Qty  (col J)
+        ws.cell(r, 5, f"=ProductCost!K{pc_r}")    # Shipclues Qty (col K)
+        ws.cell(r, 6, f"=ProductCost!L{pc_r}")    # Expressfly Qty(col L)
+        ws.cell(r, 7, f"=SUM(D{r}:F{r})")         # Delivered Qty
+        ws.cell(r, 8, None)                        # H RTO Qty     - populate_unit_counts
+        ws.cell(r, 9, None)                        # I Unknown Qty - populate_unit_counts
         ws.cell(r, 10, f"=IFERROR(G{r}/C{r}*100,0)")
         ws.cell(r, 11, f"=IFERROR(H{r}/C{r}*100,0)")
-        ws.cell(r, 12, f"=I{r}+J{r}+K{r}")
+        ws.cell(r, 12, f"=IFERROR(I{r}/C{r}*100,0)")
+        ws.cell(r, 13, f"=J{r}+K{r}+L{r}")
 
     total_row = 3 + rollup_len
     if rollup_len:
         last = total_row - 1
         ws.cell(total_row, 2, "TOTAL").font = HEADER_FONT
-        for col in (3, 4, 5, 7, 8):
+        for col in (3, 4, 5, 6, 8, 9):
             c = get_column_letter(col)
             ws.cell(total_row, col, f"=SUM({c}3:{c}{last})").font = HEADER_FONT
-        ws.cell(total_row, 6, f"=SUM(D{total_row}:E{total_row})").font = HEADER_FONT
-        ws.cell(total_row, 9,
-                f"=IFERROR(F{total_row}/C{total_row}*100,0)").font = HEADER_FONT
+        ws.cell(total_row, 7, f"=SUM(G3:G{last})").font = HEADER_FONT
         ws.cell(total_row, 10,
                 f"=IFERROR(G{total_row}/C{total_row}*100,0)").font = HEADER_FONT
         ws.cell(total_row, 11,
                 f"=IFERROR(H{total_row}/C{total_row}*100,0)").font = HEADER_FONT
         ws.cell(total_row, 12,
-                f"=I{total_row}+J{total_row}+K{total_row}").font = HEADER_FONT
+                f"=IFERROR(I{total_row}/C{total_row}*100,0)").font = HEADER_FONT
+        ws.cell(total_row, 13,
+                f"=J{total_row}+K{total_row}+L{total_row}").font = HEADER_FONT
 
     # ----- Orders vs Units reconciliation note -----
-    # DeliveryAnalysis counts UNITS; Reconciliation counts ORDERS. The gap is
-    # delivered orders containing more than one unit.
     note_row = total_row + 2
-    ws.cell(note_row, 2, "Delivered Units (this sheet)").font = HEADER_FONT
-    ws.cell(note_row, 6, f"=F{total_row}" if rollup_len else 0).font = HEADER_FONT
+    ws.cell(note_row,     2, "Delivered Units (this sheet)").font = HEADER_FONT
+    ws.cell(note_row,     7, f"=G{total_row}" if rollup_len else 0).font = HEADER_FONT
     ws.cell(note_row + 1, 2, "Delivered Orders (Reconciliation)").font = HEADER_FONT
-    ws.cell(note_row + 1, 6, "=Reconciliation!E6+Reconciliation!E7").font = HEADER_FONT
+    ws.cell(note_row + 1, 7, "=Reconciliation!E6").font = HEADER_FONT
     ws.cell(note_row + 2, 2, "Difference (multi-unit orders)").font = HEADER_FONT
-    ws.cell(note_row + 2, 6, f"=F{note_row}-F{note_row + 1}").font = HEADER_FONT
+    ws.cell(note_row + 2, 7, f"=G{note_row}-G{note_row + 1}").font = HEADER_FONT
 
-    widths = {2: 55, 3: 12, 4: 12, 5: 12, 6: 16, 7: 12, 8: 14,
-              9: 12, 10: 10, 11: 12, 12: 10}
+    # ----- Fulfilled: units vs orders across sheets -----
+    # Total Qty counts units, Reconciliation / CourierAnalysis count orders, so
+    # they differ by exactly the extra units in multi-unit orders.
+    # populate_unit_counts fills the extra-units value (row f + 3).
+    f = note_row + 4
+    ca_total = ('INDEX(CourierAnalysis!B:B,'
+                'MATCH("GRAND TOTAL",CourierAnalysis!A:A,0))')
+    labels = [
+        ("Fulfilled Units (Total Qty, this sheet)", f"=C{total_row}" if rollup_len else 0),
+        ("Fulfilled Orders (Reconciliation)",       "=Reconciliation!E4"),
+        ("Fulfilled Orders (CourierAnalysis)",      f"={ca_total}"),
+        ("Extra units from multi-unit orders",      None),
+        ("Check: Units - Extra - Orders (should be 0)", f"=G{f}-G{f + 3}-G{f + 1}"),
+        ("Check: Reconciliation - CourierAnalysis (should be 0)", f"=G{f + 1}-G{f + 2}"),
+    ]
+    for k, (label, val) in enumerate(labels):
+        ws.cell(f + k, 2, label).font = HEADER_FONT
+        ws.cell(f + k, 7, val).font = HEADER_FONT
+
+    widths = {2: 55, 3: 12, 4: 14, 5: 15, 6: 16, 7: 16, 8: 12, 9: 14,
+              10: 12, 11: 10, 12: 12, 13: 10}
     for c, w in widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
     ws.freeze_panes = "C3"
+    return f + 3   # row for populate_unit_counts' extra-units value
 
 
-def populate_unit_counts(ws_da, raw_fulfilled, rollup_products, classification):
-    """Fill DeliveryAnalysis C (Total Qty), G (RTO Qty) and H (Unknown Qty).
-
-    Counted from the same line items and the same order buckets that feed
-    ProductCost columns H/I, so Delivered + RTO + Unknown reconciles to Total
-    per parent product.
-    """
+def populate_unit_counts(ws_da, raw_fulfilled, rollup_products, classification,
+                         extra_row=None):
+    """Fill DeliveryAnalysis C (Total Qty), H (RTO Qty) and I (Unknown Qty)."""
     rto = classification["bd_rto"] | classification["other_rto"]
     unknown = classification["unknown"]
 
-    parent_qty = defaultdict(int)
-    parent_rto = defaultdict(int)
+    parent_qty     = defaultdict(int)
+    parent_rto     = defaultdict(int)
     parent_unknown = defaultdict(int)
 
     for _, row in raw_fulfilled.iterrows():
@@ -1008,9 +1171,22 @@ def populate_unit_counts(ws_da, raw_fulfilled, rollup_products, classification):
 
     for i, pname in enumerate(rollup_products):
         r = 3 + i
-        ws_da.cell(r, 3, parent_qty.get(pname, 0))
-        ws_da.cell(r, 7, parent_rto.get(pname, 0))
-        ws_da.cell(r, 8, parent_unknown.get(pname, 0))
+        ws_da.cell(r, 3, parent_qty.get(pname, 0))      # C Total Qty
+        ws_da.cell(r, 8, parent_rto.get(pname, 0))      # H RTO Qty
+        ws_da.cell(r, 9, parent_unknown.get(pname, 0))  # I Unknown Qty
+
+    # Units beyond the first in each order: Total Qty - this == fulfilled orders
+    per_order = defaultdict(int)
+    for _, row in raw_fulfilled.iterrows():
+        try:
+            q = int(row.get("Lineitem quantity") or 0)
+        except (ValueError, TypeError):
+            q = 0
+        if row.get("Lineitem name") and q:
+            per_order[row.get("Name")] += q
+    extra = sum(q - 1 for q in per_order.values())
+    if extra_row:
+        ws_da.cell(extra_row, 7, extra).font = HEADER_FONT
 
     # A parent with no delivered units never enters the ProductCost rollup, so
     # its RTO/Unknown units would be invisible on this sheet. Surface it rather
@@ -1068,6 +1244,130 @@ def write_payment_split(ws, payment_split, start_row=35):
         ws.column_dimensions[get_column_letter(col)].width = max(cur, w)
 
 
+def write_courier_analysis(ws, classification, orders_df):
+    """
+    CourierAnalysis sheet — one row per fulfilled order, split by the courier
+    whose status decided it in classify_orders(). Using the same
+    classification as Reconciliation keeps GRAND TOTAL Fulfilled / Delivered /
+    RTO equal to Reconciliation E4 / E6 / RTO, with no order counted twice
+    and none dropped (in-flight orders count as Fulfilled only; orders with
+    no tracking anywhere land under "No Tracking").
+
+    Columns: Platform/Service | Fulfilled | Delivered | RTO | Delivery% | RTO%
+           | COD Orders | COD% | Prepaid Orders | Prepaid%
+           | COD Delivered | COD Delivery% | Prepaid Delivered | Prepaid Delivery%
+    """
+    paid_set = set(
+        orders_df.loc[orders_df["Financial Status"] == "paid", "Name"].dropna().tolist()
+    )
+    delivered_set = classification["bd_delivered"] | classification["other_delivered"]
+    rto_set = classification["bd_rto"] | classification["other_rto"]
+
+    def empty():
+        return {"fulfilled": 0, "delivered": 0, "rto": 0,
+                "cod": 0, "prepaid": 0,
+                "cod_delivered": 0, "prepaid_delivered": 0}
+
+    def add(store, key, order_no, delivered, rto):
+        if key not in store:
+            store[key] = empty()
+        d = store[key]
+        d["fulfilled"] += 1
+        if delivered:
+            d["delivered"] += 1
+        elif rto:
+            d["rto"] += 1
+        if order_no in paid_set:
+            d["prepaid"] += 1
+            if delivered:
+                d["prepaid_delivered"] += 1
+        else:
+            d["cod"] += 1
+            if delivered:
+                d["cod_delivered"] += 1
+
+    platform_data = {}
+    platform_services = {}   # platform -> {service -> data}
+    for n, (plat, courier_name) in classification["courier_of"].items():
+        delivered = n in delivered_set
+        rto = n in rto_set
+        svc = "No Tracking" if plat == "No Tracking" else _service_of(courier_name)
+        add(platform_data, plat, n, delivered, rto)
+        add(platform_services.setdefault(plat, {}), svc, n, delivered, rto)
+
+    HDRS = ["Courier / Service", "Fulfilled", "Delivered", "RTO", "Delivery%", "RTO%",
+            "COD Orders", "COD%", "Prepaid Orders", "Prepaid%",
+            "COD Delivered", "COD Delivery%", "Prepaid Delivered", "Prepaid Delivery%"]
+
+    LIGHT_BLUE = PatternFill("solid", start_color="DDEEFF", end_color="DDEEFF")
+
+    def write_data_row(ws, r, key, d, bold=False, fill=None):
+        f = d["fulfilled"] or 1
+        vals = [
+            key,
+            d["fulfilled"],
+            d["delivered"],
+            d["rto"],
+            round(d["delivered"] / f * 100, 2),
+            round(d["rto"]       / f * 100, 2),
+            d["cod"],
+            round(d["cod"]     / f * 100, 2),
+            d["prepaid"],
+            round(d["prepaid"] / f * 100, 2),
+            d["cod_delivered"],
+            round(d["cod_delivered"]     / (d["cod"]     or 1) * 100, 2),
+            d["prepaid_delivered"],
+            round(d["prepaid_delivered"] / (d["prepaid"] or 1) * 100, 2),
+        ]
+        for c, v in enumerate(vals, start=1):
+            cell = ws.cell(r, c, v)
+            if bold:
+                cell.font = HEADER_FONT
+            if fill:
+                cell.fill = fill
+
+    # Header row
+    for col, label in enumerate(HDRS, start=1):
+        ws.cell(1, col, label).font = HEADER_FONT
+
+    r = 2
+    platform_order = ["Bluedart", "Shipclues", "Expressfly", "No Tracking"]
+    # add any unexpected platforms at the end
+    platform_order += [p for p in platform_data if p not in platform_order]
+
+    svc_preferred = ["Bluedart", "Delhivery", "Delhivery 1kg", "Bluedart 1kg",
+                     "Shadowfax", "Ekart", "Xpressbees", "Assumed Delivered"]
+
+    for plat in platform_order:
+        if plat not in platform_data:
+            continue
+        # Platform summary row (bold + light blue)
+        write_data_row(ws, r, plat, platform_data[plat], bold=True, fill=LIGHT_BLUE)
+        r += 1
+        # Service rows indented under platform
+        svcs = platform_services.get(plat, {})
+        ordered_svcs = svc_preferred + [s for s in sorted(svcs) if s not in svc_preferred]
+        for svc in ordered_svcs:
+            if svc not in svcs:
+                continue
+            write_data_row(ws, r, f"  {svc}", svcs[svc])
+            r += 1
+        r += 1  # blank row between platforms
+
+    # Grand total
+    tot = empty()
+    for d in platform_data.values():
+        for k in tot:
+            tot[k] += d[k]
+    write_data_row(ws, r, "GRAND TOTAL", tot, bold=True)
+
+    widths = {1: 34, 2: 12, 3: 12, 4: 10, 5: 14, 6: 10,
+              7: 14, 8: 10, 9: 16, 10: 12, 11: 16, 12: 18, 13: 18, 14: 20}
+    for c, w in widths.items():
+        ws.column_dimensions[get_column_letter(c)].width = w
+    ws.freeze_panes = "B2"
+
+
 def write_reconciliation(ws, totals, totals_cls, orders_df, pc_total_row,
                          payment_split):
     """
@@ -1095,94 +1395,68 @@ def write_reconciliation(ws, totals, totals_cls, orders_df, pc_total_row,
     ws["D4"] = "Fullfield Orders"; ws["E4"] = fulfilled_orders
 
     ws["D6"] = "Delivered"
-    ws["E6"] = bd_delivered
-    ws["F6"] = bd_delivered_amt
-    ws["D7"] = "Other Delivered"
-    ws["E7"] = other_delivered
-    ws["F7"] = other_delivered_amt
-    ws["D8"] = "RTO"
-    ws["E8"] = bd_rto
-    ws["F8"] = bd_rto_amt
-    ws["D9"] = "Other RTO"
-    ws["E9"] = other_rto
-    ws["F9"] = other_rto_amt
-    # Fulfilled orders that are neither delivered nor RTO: still in transit, not
-    # picked up, or with no courier record at all. Without this row E6:E9 falls
-    # short of E4 and Delivery% + RTO% does not add up to 100.
-    ws["D10"] = "Unknown / In Transit"
-    ws["E10"] = unknown
-    ws["F10"] = unknown_amt
+    ws["E6"] = f"={bd_delivered}+{other_delivered}"
+    ws["F6"] = f"={bd_delivered_amt}+{other_delivered_amt}"
+    ws["D7"] = "RTO"
+    ws["E7"] = f"={bd_rto}+{other_rto}"
+    ws["F7"] = f"={bd_rto_amt}+{other_rto_amt}"
+    ws["D8"] = "Unknown / In Transit"
+    ws["E8"] = unknown
+    ws["F8"] = unknown_amt
 
-    ws["E11"] = "=SUM(E6:E10)"
-    ws["F11"] = "=SUM(F6:F10)"
+    ws["E9"]  = "=SUM(E6:E8)"
+    ws["F9"]  = "=SUM(F6:F8)"
 
-    ws["D13"] = "Prepaid orders"
-    ws["E13"] = prepaid_count
-    ws["F13"] = prepaid_amt
+    ws["D11"] = "Prepaid orders %"; ws["E11"] = prepaid_count; ws["F11"] = prepaid_amt
 
-    ws["D14"] = "Other Courier%"; ws["E14"] = "=IFERROR((E7+E9)/E4*100,0)"
-    ws["D15"] = "Bluedart%";       ws["E15"] = "=IFERROR((E8+E6)/E4*100,0)"
-    ws["D16"] = "Total Delivery%"; ws["E16"] = "=IFERROR((E6+E7)/E4*100,0)"
-    ws["D17"] = "Total RTO%";      ws["E17"] = "=IFERROR((E8+E9)/E4*100,0)"
-    ws["D18"] = "Bluedart RTO%";   ws["E18"] = "=IFERROR(E8/(E8+E6)*100,0)"
-    ws["D19"] = "Other RTO%";      ws["E19"] = "=IFERROR(E9/(E7+E9)*100,0)"
-    ws["D20"] = "Prepaid orders";  ws["E20"] = "=IFERROR(E13/E3*100,0)"
-    ws["D21"] = "Fullfillment%";   ws["E21"] = "=IFERROR(E4/E3*100,0)"
-    ws["D22"] = "Cancelletion%";   ws["E22"] = "=100-E21"
-    ws["D23"] = "Shiping Avg on Delivered";        ws["E23"] = "=IFERROR(-(I8+I9)/(E6+E7),0)"
-    ws["D24"] = "Bluedart Avg on Delivered";       ws["E24"] = "=IFERROR(-I8/E6,0)"
-    ws["D25"] = "Other Avg on Delivered";          ws["E25"] = "=IFERROR(-I9/E7,0)"
-    ws["D26"] = "Total Shiping Avg";               ws["E26"] = "=IFERROR(-(I8+I9)/(E6+E7+E8+E9),0)"
-    ws["D27"] = "Bluedart Total Shiping Avg";      ws["E27"] = "=IFERROR(-I8/(E6+E8),0)"
-    ws["D28"] = "Other Total Shiping Avg";         ws["E28"] = "=IFERROR(-I9/(E7+E9),0)"
-    # Completes the Delivery% / RTO% split: E16 + E17 + E29 = 100.
-    ws["D29"] = "Unknown / In Transit%"; ws["E29"] = "=IFERROR(E10/E4*100,0)"
-    ws["D30"] = "Status Coverage Check"; ws["E30"] = "=E16+E17+E29"
+    ws["D13"] = "Fullfillment%";   ws["E13"] = "=IFERROR(E4/E3*100,0)"
+    ws["D14"] = "Cancelletion%";   ws["E14"] = "=100-E13"
+    ws["D15"] = "Total Delivery%"; ws["E15"] = "=IFERROR(E6/E4*100,0)"
+    ws["D16"] = "Total RTO%";      ws["E16"] = "=IFERROR(E7/E4*100,0)"
+    ws["D17"] = "Unknown / In Transit%"; ws["E17"] = "=IFERROR(E8/E4*100,0)"
+    ws["D18"] = "Status Coverage Check"; ws["E18"] = "=E15+E16+E17"
+    ws["D19"] = "Shipping Avg / Delivered Order"; ws["E19"] = "=IFERROR(-(I8+I9+I10)/E6,0)"
 
     # ----- Settled basis -----
-    # E16/E17 divide by every fulfilled order, including those still in flight,
-    # which drags RTO% down by however much was undelivered at export time.
-    # Dividing by settled orders only makes months comparable.
-    ws["D31"] = "Settled Orders (excl Unknown)"; ws["E31"] = "=E6+E7+E8+E9"
-    ws["D32"] = "Delivery% (settled)"; ws["E32"] = "=IFERROR((E6+E7)/E31*100,0)"
-    ws["D33"] = "RTO% (settled)";      ws["E33"] = "=IFERROR((E8+E9)/E31*100,0)"
+    ws["D21"] = "Settled Orders (excl Unknown)"; ws["E21"] = "=E6+E7"
+    ws["D22"] = "Delivery% (settled)"; ws["E22"] = "=IFERROR(E6/E21*100,0)"
+    ws["D23"] = "RTO% (settled)";      ws["E23"] = "=IFERROR(E7/E21*100,0)"
+
+    # ----- Sales / ROAS block -----
+    ws["D25"] = "Totale Sales";              ws["E25"] = totals["total_sales_raw"]
+    ws["D26"] = "After Cancellletion sales"; ws["E26"] = totals["after_cancellation_sales"]
+    ws["D27"] = "Meta spend";                ws["E27"] = "=-I7"
+    ws["D28"] = "ROAS";                      ws["E28"] = "=IFERROR(E25/E27,0)"
+    ws["D29"] = "After Cancellletion ROAS";  ws["E29"] = "=IFERROR(E26/E27,0)"
 
     # ----- Payment mode split -----
-    write_payment_split(ws, payment_split, start_row=35)
+    write_payment_split(ws, payment_split, start_row=31)
 
     # ----- Middle block (P&L) -----
-    ws["H6"]  = "Net Sales";          ws["I6"]  = "=F6+F7"
-    ws["H7"]  = "Meta Spend";         ws["I7"]  = None; ws["I7"].fill  = YELLOW
-    ws["H8"]  = "Bluedart Shipping";  ws["I8"]  = None; ws["I8"].fill  = YELLOW
-    ws["H9"]  = "Other Shipping";     ws["I9"]  = None; ws["I9"].fill  = YELLOW
-    ws["H10"] = "Product Cost";       ws["I10"] = f"=-ProductCost!L{pc_total_row}"
-    ws["H11"] = "Refunds";            ws["I11"] = None; ws["I11"].fill = YELLOW
-    ws["H12"] = "Exchange";           ws["I12"] = None; ws["I12"].fill = YELLOW
-    ws["H13"] = "Meta agency fees";   ws["I13"] = "=-(-(I7)*7)/100"
-    ws["H14"] = "Rent";               ws["I14"] = None; ws["I14"].fill = YELLOW
-    ws["H15"] = "Lightbill";          ws["I15"] = None; ws["I15"].fill = YELLOW
-    ws["H16"] = "Salary";             ws["I16"] = None; ws["I16"].fill = YELLOW
-    ws["K16"] = "Avg per order"
-    ws["H17"] = "Gross";              ws["I17"] = "=SUM(I6:I16)"
-    ws["J17"] = "=E6+E7";             ws["K17"] = "=IFERROR(I17/J17,0)"
-    ws["H18"] = "Cash Expense";       ws["I18"] = None; ws["I18"].fill = YELLOW
-    ws["H19"] = "Net ";               ws["I19"] = "=SUM(I17:I18)"
+    ws["H6"]  = "Net Sales";              ws["I6"]  = "=F6"
+    ws["H7"]  = "Meta Spend";             ws["I7"]  = None; ws["I7"].fill  = YELLOW
+    ws["H8"]  = "Bluedart Shipping";      ws["I8"]  = None; ws["I8"].fill  = YELLOW
+    ws["H9"]  = "Shipclues Shipping";     ws["I9"]  = None; ws["I9"].fill  = YELLOW
+    ws["H10"] = "Expressfly Shipping";    ws["I10"] = None; ws["I10"].fill = YELLOW
+    ws["H11"] = "Product Cost";           ws["I11"] = f"=-ProductCost!O{pc_total_row}"
+    ws["H12"] = "Refunds";                ws["I12"] = None; ws["I12"].fill = YELLOW
+    ws["H13"] = "Exchange";               ws["I13"] = None; ws["I13"].fill = YELLOW
+    ws["H14"] = "Meta agency fees";       ws["I14"] = "=-(-(I7)*7)/100"
+    ws["H15"] = "Rent";                   ws["I15"] = None; ws["I15"].fill = YELLOW
+    ws["H16"] = "Lightbill";              ws["I16"] = None; ws["I16"].fill = YELLOW
+    ws["H17"] = "Salary";                 ws["I17"] = None; ws["I17"].fill = YELLOW
+    ws["K17"] = "Avg per delivered order"
+    ws["H18"] = "Gross";                  ws["I18"] = "=SUM(I6:I17)"
+    ws["J18"] = "=E6";                    ws["K18"] = "=IFERROR(I18/J18,0)"
+    ws["H19"] = "Cash Expense";           ws["I19"] = None; ws["I19"].fill = YELLOW
+    ws["H20"] = "Net ";                   ws["I20"] = "=SUM(I18:I19)"
 
     # Reference figure only — deliberately not deducted from Gross or Net.
-    # RTO'd stock comes back sellable, so expensing it would write off
-    # inventory still on hand. Rate per RTO = average product cost per piece
-    # off the ProductCost TOTAL row, so it tracks the actual product mix.
-    ws["H21"] = "RTO Cost";           ws["I21"] = "=(E8+E9)*M22"
-    ws["M21"] = "Rate per RTO"
-    ws["M22"] = (f"=IFERROR(ProductCost!L{pc_total_row}"
-                 f"/ProductCost!J{pc_total_row},0)")
+    ws["H22"] = "RTO Product Cost"
+    ws["I22"] = (f"=E7*IFERROR(ProductCost!O{pc_total_row}"
+                 f"/ProductCost!M{pc_total_row},0)")
 
-    # NEW: auto-filled total sales fields
-    ws["H24"] = "Totale Sales";              ws["I24"] = totals["total_sales_raw"]
-    ws["H25"] = "After Cancellletion sales"; ws["I25"] = totals["after_cancellation_sales"]
-    ws["H26"] = "Meta spend";                ws["I26"] = "=-I7"
-    ws["H27"] = "ROAS";                      ws["I27"] = "=IFERROR(I24/I26,0)"
-    ws["H28"] = "After Cancellletion ROAS";  ws["I28"] = "=IFERROR(I25/I26,0)"
+    # Remove old H33-H37 block (clear by not writing them)
 
     for col in "DHIJKLMN":
         ws.column_dimensions[col].width = 22
@@ -1336,22 +1610,26 @@ def main():
     # Build workbook
     wb = Workbook()
     ws_o = wb.active; ws_o.title = "Orders"
-    ws_b = wb.create_sheet("BluedartSatus")
-    ws_x = wb.create_sheet("OtherStatus")
-    ws_p = wb.create_sheet("ProductCost")
+    ws_b  = wb.create_sheet("BluedartSatus")
+    ws_sc = wb.create_sheet("ShipcluesStatus")
+    ws_ef = wb.create_sheet("ExpressflyStatus")
+    ws_p  = wb.create_sheet("ProductCost")
     ws_d = wb.create_sheet("DeliveryAnalysis")
     ws_r = wb.create_sheet("Reconciliation")
     ws_pnl = wb.create_sheet("PNL")
+    ws_ca  = wb.create_sheet("CourierAnalysis")
 
     write_orders(ws_o, orders_df, classification)
     write_bluedart_status(ws_b, bd_rows)
-    write_other_status(ws_x, other_rows, assumed)
+    write_split_courier_tabs(ws_sc, ws_ef, expressfly_rows, shipclues_rows, delivery_rows, assumed)
     write_product_cost(ws_p, pc_data)
-    write_delivery_analysis(ws_d, rollup_len)
-    populate_unit_counts(ws_d, raw_fulfilled, rollup_products, classification)
+    extra_row = write_delivery_analysis(ws_d, rollup_len)
+    populate_unit_counts(ws_d, raw_fulfilled, rollup_products, classification,
+                         extra_row)
     write_reconciliation(ws_r, totals, totals_cls, orders_df, pc_total_row,
                          payment_split)
     write_pnl(ws_pnl, pnl_rows)
+    write_courier_analysis(ws_ca, classification, orders_df)
 
     out_path = outdir / f"{month_name}_{year}_{store_name}_ORDERS.xlsx"
     wb.save(out_path)
