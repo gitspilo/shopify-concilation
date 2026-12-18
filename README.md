@@ -29,13 +29,13 @@ The script prompts for fixed costs and brand order counts. Previously entered va
 
 ```bash
 # For KUDBI:
-python reconcile.py --store KUDBI --inputs-dir ./input_sep_kudbi
+python reconcile.py --store KUDBI --inputs-dir ./input_oct_kudbi
 
 # For SOFTSTITCH:
 python reconcile.py --store SOFTSTITCH --inputs-dir ./input_aug_soft
 
 # For a new store (after creating stores/KANTHA.json):
-python reconcile.py --store KANTHAKALA --inputs-dir ./input_sep_kantha
+python reconcile.py --store KANTHAKALA --inputs-dir ./input_oct_kantha
 
 # Override month/year if auto-detection picks wrong:
 python reconcile.py --store KUDBI --inputs-dir . --month MAY --year 2026
