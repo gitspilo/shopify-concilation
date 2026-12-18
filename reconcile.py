@@ -41,7 +41,7 @@ from openpyxl.utils.datetime import from_excel
 ORDERS_COLUMNS = [
     "Name", "Financial Status", "Paid at", "Fulfillment Status", "Fulfilled at",
     "Subtotal", "Shipping", "Taxes", "Total",
-    "Bluedart", "Other",
+    "Bluedart", "Shipclues", "Expressfly",
     "Lineitem name", "Created at", "Lineitem quantity", "Lineitem price",
     "Lineitem compare at price", "Lineitem sku", "Lineitem requires shipping",
     "Lineitem taxable", "Lineitem fulfillment status",
@@ -449,7 +449,8 @@ def build_orders(shopify_csv):
 
     out = pd.DataFrame({c: df_dedup.get(c) for c in ORDERS_COLUMNS})
     out["Bluedart"] = None
-    out["Other"] = None
+    out["Shipclues"] = None
+    out["Expressfly"] = None
 
     numeric_cols = ("Subtotal", "Shipping", "Taxes", "Total",
                     "Lineitem price", "Lineitem compare at price", "Lineitem discount",
@@ -767,18 +768,18 @@ def write_orders(ws, orders_df, classification):
         # Bluedart col (J=10): VLOOKUP
         ws.cell(i, 10, f'=IFERROR(VLOOKUP(A{i},BluedartSatus!$A:$B,2,FALSE),"")')
 
-        # Other col (K=11): VLOOKUP, but if the order is in the "paid + no status"
-        # set, hardcode "Delivered" because there's nothing to look up.
+        # Shipclues col (K=11): VLOOKUP into ShipcluesStatus
+        ws.cell(i, 11, f'=IFERROR(VLOOKUP(A{i},ShipcluesStatus!$A:$B,2,FALSE),"")')
+
+        # Expressfly col (L=12): VLOOKUP, but if the order is in the "paid + no
+        # status" set, hardcode "Delivered" because there's nothing to look up.
         if name_val in assumed:
-            ws.cell(i, 11, "Delivered")
+            ws.cell(i, 12, "Delivered")
         else:
-            ws.cell(i, 11,
-                f'=IFERROR(VLOOKUP(A{i},ShipcluesStatus!$A:$B,2,FALSE),'
-                f'IFERROR(VLOOKUP(A{i},ExpressflyStatus!$A:$B,2,FALSE),""))'
-            )
+            ws.cell(i, 12, f'=IFERROR(VLOOKUP(A{i},ExpressflyStatus!$A:$B,2,FALSE),"")')
 
     widths = {1: 8, 2: 14, 3: 18, 4: 16, 5: 18, 6: 9, 7: 9, 8: 8, 9: 10,
-              10: 22, 11: 22, 12: 36}
+              10: 22, 11: 22, 12: 22, 13: 36}
     for c, w in widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
     ws.freeze_panes = "A2"
