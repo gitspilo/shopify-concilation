@@ -1417,6 +1417,7 @@ def write_reconciliation(ws, totals, totals_cls, orders_df, pc_total_row,
     ws["D17"] = "Unknown / In Transit%"; ws["E17"] = "=IFERROR(E8/E4*100,0)"
     ws["D18"] = "Status Coverage Check"; ws["E18"] = "=E15+E16+E17"
     ws["D19"] = "Shipping Avg / Delivered Order"; ws["E19"] = "=IFERROR(-(I8+I9+I10)/E6,0)"
+    ws["D20"] = "Shipping Avg / Fulfilled Order"; ws["E20"] = "=IFERROR(-(I8+I9+I10)/E4,0)"
 
     # ----- Settled basis -----
     ws["D21"] = "Settled Orders (excl Unknown)"; ws["E21"] = "=E6+E7"
@@ -1446,11 +1447,21 @@ def write_reconciliation(ws, totals, totals_cls, orders_df, pc_total_row,
     ws["H15"] = "Rent";                   ws["I15"] = None; ws["I15"].fill = YELLOW
     ws["H16"] = "Lightbill";              ws["I16"] = None; ws["I16"].fill = YELLOW
     ws["H17"] = "Salary";                 ws["I17"] = None; ws["I17"].fill = YELLOW
-    ws["K17"] = "Avg per delivered order"
     ws["H18"] = "Gross";                  ws["I18"] = "=SUM(I6:I17)"
-    ws["J18"] = "=E6";                    ws["K18"] = "=IFERROR(I18/J18,0)"
     ws["H19"] = "Cash Expense";           ws["I19"] = None; ws["I19"].fill = YELLOW
     ws["H20"] = "Net ";                   ws["I20"] = "=SUM(I18:I19)"
+
+    # ----- Per delivered order (fixed costs = Rent, Lightbill, Salary) -----
+    # Starts on the Net Sales row (6).
+    ws["K6"]  = "Avg per delivered order"; ws["K6"].font = HEADER_FONT
+    ws["K7"]  = "Delivered orders";        ws["L7"]  = "=E6"
+    ws["K8"]  = "Before fixed cost";       ws["L8"]  = "=IFERROR(SUM(I6:I14)/L7,0)"
+    ws["K9"]  = "After fixed cost";        ws["L9"]  = "=IFERROR(I18/L7,0)"
+    ws["K11"] = "Fixed cost";              ws["L11"] = "=SUM(L12:L14)"
+    ws["K11"].font = HEADER_FONT
+    ws["K12"] = "Rent";                    ws["L12"] = "=IFERROR(I15/L7,0)"
+    ws["K13"] = "Lightbill";               ws["L13"] = "=IFERROR(I16/L7,0)"
+    ws["K14"] = "Salary";                  ws["L14"] = "=IFERROR(I17/L7,0)"
 
     # Reference figure only — deliberately not deducted from Gross or Net.
     ws["H22"] = "RTO Product Cost"
