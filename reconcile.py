@@ -1468,6 +1468,16 @@ def write_reconciliation(ws, totals, totals_cls, orders_df, pc_total_row,
     ws["I22"] = (f"=E7*IFERROR(ProductCost!O{pc_total_row}"
                  f"/ProductCost!M{pc_total_row},0)")
 
+    # ----- Meta spend per order (I7 is entered negative) -----
+    ws["H25"] = "Meta Spend Avg";          ws["H25"].font = HEADER_FONT
+    ws["H26"] = "Per Total Order";         ws["I26"] = "=IFERROR(-I7/E3,0)"
+    ws["H27"] = "Per Fulfilled Order";     ws["I27"] = "=IFERROR(-I7/E4,0)"
+    ws["H28"] = "Per Delivered Order";     ws["I28"] = "=IFERROR(-I7/E6,0)"
+
+    # Key figures: bold labels.
+    for ref in ("D6", "D7", "D15", "D16", "D19", "D29", "H6", "H20"):
+        ws[ref].font = HEADER_FONT
+
     # Remove old H33-H37 block (clear by not writing them)
 
     for col in "DHIJKLMN":
